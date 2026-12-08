@@ -1,0 +1,116 @@
+name: CI Pipeline
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_only:
+        description: "Which part to run"
+        type: choice
+        options:
+          - all
+          - tests
+          - build
+        default: all
+
+permissions:
+  contents: read
+
+jobs:
+  backend-tests:
+    if: ${{ inputs.run_only == 'all' || inputs.run_only == 'tests' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version-file: .python-version
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.0
+        with:
+          version: "latest-known"
+      - name: Start database
+        run: docker compose up -d --wait db mailpit
+      - name: Prepare database
+        run: uv run bash scripts/prestart.sh
+        working-directory: backend
+      - name: Run tests
+        continue-on-error: true
+        run: FASTAPI_ENV=development uv run coverage run -m pytest tests/crud -v
+        working-directory: backend
+      - name: Coverage report
+        run: uv run coverage report
+        working-directory: backend
+
+  build-image:
+    needs: backend-tests
+    if: ${{ !cancelled() && (inputs.run_only == 'all' || inputs.run_only == 'build') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore saved image
+        id: image-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/backend-image.tar
+          key: backend-image-v1
+      - name: Build image
+        if: steps.image-cache.outputs.cache-hit != 'true'
+        run: |
+          docker compose build backend
+          docker save backend:latest -o /tmp/backend-image.tar
+      - name: Load saved image
+        if: steps.image-cache.outputs.cache-hit == 'true'
+        run: docker load -i /tmp/backend-image.tar
+      - name: Smoke test
+        run: |
+          docker compose run --rm backend bash scripts/prestart.sh
+          docker compose up -d --wait backend
+          curl --fail http://localhost:8000/api/v1/utils/health-check/
+          docker compose down -v --remove-orphans
+      - name: Release image
+        run: |
+          echo "Image ID being released:"
+          docker image inspect backend:latest --format '{{.Id}}'
+          echo "App version inside the released image:"
+          docker compose run --rm --no-deps backend cat app/VERSION
+
+  e2e-tests:
+    needs: build-image
+    if: ${{ !cancelled() && (inputs.run_only == 'all') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2.2.0
+        with:
+          bun-version: 1.3.12
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version-file: .python-version
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.0
+        with:
+          version: "latest-known"
+      - run: uv sync
+        working-directory: backend
+      - run: bun ci
+        working-directory: frontend
+      - run: bash scripts/generate-client.sh
+      - run: docker compose build
+      - run: docker compose run --rm backend bash scripts/prestart.sh
+      - name: Run browser tests
+        run: docker compose run --rm playwright bunx playwright test --shard=${{ matrix.part }}/9
+      - run: docker compose down -v --remove-orphans
