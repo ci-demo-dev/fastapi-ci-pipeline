@@ -57,7 +57,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/backend-image.tar
-          key: backend-image-v1
+          key: backend-image-${{ hashFiles('backend/**', 'frontend/**', 'uv.lock', 'bun.lock') }}
       - name: Build image
         if: steps.image-cache.outputs.cache-hit != 'true'
         run: |
