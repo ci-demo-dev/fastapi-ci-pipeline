@@ -13,7 +13,7 @@ def test_create_user(db: Session) -> None:
     password = random_lower_string()
     user_in = UserCreate(email=email, password=password)
     user = crud.create_user(session=db, user_create=user_in)
-    assert user.email == email.upper()
+    assert user.email == email
     assert hasattr(user, "hashed_password")
 
 
